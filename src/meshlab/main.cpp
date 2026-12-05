@@ -27,7 +27,7 @@
 #include <QGLFormat>
 #include <QString>
 #include <clocale>
-
+#include <QTranslator>
 #ifdef _WIN32
 #include <windows.h>
 #include <tchar.h>
@@ -57,6 +57,18 @@ int main(int argc, char *argv[])
 	}
 
 	MeshLabApplication app(argc, argv);
+	QTranslator qtTranslator;
+QTranslator meshLabTranslator;
+
+const QString langDir =
+    app.applicationDirPath() + "/translations/";
+
+if (meshLabTranslator.load(langDir + "meshlab_ru.qm")) {
+    if (qtTranslator.load(langDir + "qt_ru.qm"))
+        app.installTranslator(&qtTranslator);
+
+    app.installTranslator(&meshLabTranslator);
+}
 	std::setlocale(LC_ALL, "C");
 	QLocale::setDefault(QLocale::C);
 	QCoreApplication::setOrganizationName(MeshLabApplication::organization());
