@@ -22,11 +22,17 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+    - name: Apply Russian UI patch
+      shell: bash
+      run: python meshlab_ru_patch.py patch
     - name: Setup Environment
       uses: ./.github/actions/0_setup
       with:
         qt-version: ${{env.QT_VERSION}}
         use-jurpel-qt-action: ${{matrix.os != 'macos-latest' && runner.os != 'Linux'}}
+    - name: Compile Russian translation
+      shell: bash
+      run: python meshlab_ru_patch.py compile
     - name: Setup env variables
       id: envs
       shell: bash
@@ -59,6 +65,9 @@ jobs:
         mac-certificate-pssw: ${{ secrets.MACOS_CERTIFICATE_PSSW }}
         win-certificate: ${{ secrets.WIN_CERTIFICATE }}
         win-certificate-pssw: ${{ secrets.WIN_CERTIFICATE_PSSW }}
+    - name: Install Russian translation
+      shell: bash
+      run: python meshlab_ru_patch.py deploy
     - name: Upload MeshLab Portable
       uses: actions/upload-artifact@v4
       with:
