@@ -1,80 +1,66 @@
 name: BuildMeshLab
-
-on:
-    [workflow_dispatch]
-
-env:
-  QT_VERSION: 5.15.*
-  MAC_CERT: ${{secrets.MACOS_CERT_ID}}
-  MAC_CERT_PSSW: ${{secrets.MACOS_CERTIFICATE_PSSW}}
-  WIN_CERT: ${{secrets.WIN_CERTIFICATE}}
-
+on: [workflow_dispatch]
+permissions:
+  contents: read
 jobs:
-  meshlab_build:
-    name: Build MeshLab
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ['windows-latest']
-        precision: [single_precision]
+  license_audit:
+    name: Recover dependency license evidence (no compilation)
+    runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
-    - name: Apply Russian UI patch
-      shell: bash
-      run: python meshlab_ru_patch.py patch
-    - name: Setup Environment
-      uses: ./.github/actions/0_setup
-      with:
-        qt-version: ${{env.QT_VERSION}}
-        use-jurpel-qt-action: ${{matrix.os != 'macos-latest' && runner.os != 'Linux'}}
-    - name: Compile Russian translation
-      shell: bash
-      run: python meshlab_ru_patch.py compile
-    - name: Setup env variables
-      id: envs
-      shell: bash
-      run: |
-        ARCH=$(uname -m)
-        if [ "${{matrix.precision}}" == "double_precision" ]; then
-          echo "artifact_suffix=_double_$ARCH" >> $GITHUB_OUTPUT
-        else
-          echo "artifact_suffix=_$ARCH" >> $GITHUB_OUTPUT
-        fi
-        if [ "${{matrix.os}}" == "macos-latest" ]; then
-          echo "build_options=--use_brew_qt" >> $GITHUB_OUTPUT
-        else
-          echo "build_options=" >> $GITHUB_OUTPUT
-        fi
-    - name: Build
-      uses: ./.github/actions/1_build
-      with:
-        cache-path: src/external/downloads/*
-        cache-key: external-libraries
-        build-precision: ${{matrix.precision}}
-        build-options: ${{steps.envs.outputs.build_options}}
-        nightly: true
-    - name: Deploy
-      uses: ./.github/actions/2_deploy
-      with:
-        use-brew-qt: ${{matrix.os == 'macos-latest'}}
-        mac-certificate: ${{ secrets.MACOS_CERTIFICATE }}
-        mac-certificate-id: ${{ secrets.MACOS_CERT_ID }}
-        mac-certificate-pssw: ${{ secrets.MACOS_CERTIFICATE_PSSW }}
-        win-certificate: ${{ secrets.WIN_CERTIFICATE }}
-        win-certificate-pssw: ${{ secrets.WIN_CERTIFICATE_PSSW }}
-    - name: Install Russian translation
-      shell: bash
-      run: python meshlab_ru_patch.py deploy
-    - name: Upload MeshLab Portable
-      uses: actions/upload-artifact@v4
-      with:
-        name: MeshLab_${{ runner.os }}_portable${{steps.envs.outputs.artifact_suffix}}
-        path: install/
-    - name: Upload MeshLab Packages
-      uses: actions/upload-artifact@v4
-      with:
-        name: MeshLab_${{ runner.os }}_packages${{steps.envs.outputs.artifact_suffix}}
-        path: packages/MeshLab*
+      - uses: actions/checkout@v4
+        with:
+          ref: b5e2f68525d070c3aef476a2ee2767effc825115
+          submodules: recursive
+          persist-credentials: false
+      - name: Restore the original external libraries cache
+        id: external
+        uses: actions/cache/restore@v4
+        with:
+          path: src/external/downloads/*
+          key: Windows-external-libraries
+          fail-on-cache-miss: true
+      - name: Restore Qt 5.15.2
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          cache: true
+      - name: Collect license evidence and inventory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $PWD 'license-evidence'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $roots = @{
+            external = (Join-Path $PWD 'src/external/downloads')
+            vcglib = (Join-Path $PWD 'src/vcglib')
+            meshlab_external = (Join-Path $PWD 'src/external')
+            meshlab_resources = (Join-Path $PWD 'resources')
+            qt = $env:QT_ROOT_DIR
+          }
+          $manifest = @()
+          foreach ($label in $roots.Keys) {
+            $root = $roots[$label]
+            if (-not $root -or -not (Test-Path $root)) { throw "Missing root: $label" }
+            Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction Stop | ForEach-Object {
+              $rel = [IO.Path]::GetRelativePath($root, $_.FullName)
+              if ($label -eq 'meshlab_external' -and $rel -match '^downloads[\\/]') { return }
+              if ($_.Name -match '^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE|THIRD[-_ ]?PARTY|qt_attribution)' -and $_.Length -lt 5000000 -and $_.Extension -notmatch '^\.(exe|dll|obj|lib|zip|7z|gz|tar|pdb)$') {
+                $dest = Join-Path (Join-Path $out $label) $rel
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+                Copy-Item -LiteralPath $_.FullName -Destination $dest
+                $manifest += [PSCustomObject]@{ component=$label; path=$rel; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; size=$_.Length }
+              } elseif ($_.Extension -match '^\.(dll|exe|zip|7z|gz|tar)$') {
+                $manifest += [PSCustomObject]@{ component=$label; path=$rel; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; size=$_.Length }
+              }
+            }
+          }
+          $manifest | Export-Csv (Join-Path $out 'inventory.csv') -NoTypeInformation -Encoding utf8
+          git rev-parse HEAD | Set-Content (Join-Path $out 'source-commit.txt')
+          git submodule status --recursive | Set-Content (Join-Path $out 'submodule-commits.txt')
+          'Cache contents are evidence, not a completed license package; compare binary hashes with original run 47750062137.' | Set-Content (Join-Path $out 'README.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeshLab-RU6-License-Evidence
+          path: license-evidence/
+          if-no-files-found: error
+          retention-days: 14
