@@ -3,64 +3,107 @@ on: [workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  license_audit:
-    name: Recover dependency license evidence (no compilation)
+  recover_sources:
+    name: Recover RU6 source materials (no compilation)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           ref: b5e2f68525d070c3aef476a2ee2767effc825115
           submodules: recursive
           persist-credentials: false
-      - name: Restore the original external libraries cache
-        id: external
+      - name: Restore original external libraries cache
         uses: actions/cache/restore@v4
         with:
           path: src/external/downloads/*
           key: Windows-external-libraries
           fail-on-cache-miss: true
-      - name: Restore Qt 5.15.2
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '5.15.2'
-          cache: true
-      - name: Collect license evidence and inventory
+      - name: Preserve source tree and obtain upstream source archives
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $out = Join-Path $PWD 'license-evidence'
-          New-Item -ItemType Directory -Path $out -Force | Out-Null
-          $roots = @{
-            external = (Join-Path $PWD 'src/external/downloads')
-            vcglib = (Join-Path $PWD 'src/vcglib')
-            meshlab_external = (Join-Path $PWD 'src/external')
-            meshlab_resources = (Join-Path $PWD 'resources')
-            qt = $env:QT_ROOT_DIR
-          }
-          $manifest = @()
-          foreach ($label in $roots.Keys) {
-            $root = $roots[$label]
-            if (-not $root -or -not (Test-Path $root)) { throw "Missing root: $label" }
-            Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction Stop | ForEach-Object {
-              $rel = [IO.Path]::GetRelativePath($root, $_.FullName)
-              if ($label -eq 'meshlab_external' -and $rel -match '^downloads[\\/]') { return }
-              if ($_.Name -match '^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE|THIRD[-_ ]?PARTY|qt_attribution)' -and $_.Length -lt 5000000 -and $_.Extension -notmatch '^\.(exe|dll|obj|lib|zip|7z|gz|tar|pdb)$') {
-                $dest = Join-Path (Join-Path $out $label) $rel
-                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
-                Copy-Item -LiteralPath $_.FullName -Destination $dest
-                $manifest += [PSCustomObject]@{ component=$label; path=$rel; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; size=$_.Length }
-              } elseif ($_.Extension -match '^\.(dll|exe|zip|7z|gz|tar)$') {
-                $manifest += [PSCustomObject]@{ component=$label; path=$rel; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; size=$_.Length }
-              }
-            }
-          }
-          $manifest | Export-Csv (Join-Path $out 'inventory.csv') -NoTypeInformation -Encoding utf8
-          git rev-parse HEAD | Set-Content (Join-Path $out 'source-commit.txt')
-          git submodule status --recursive | Set-Content (Join-Path $out 'submodule-commits.txt')
-          'Cache contents are evidence, not a completed license package; compare binary hashes with original run 47750062137.' | Set-Content (Join-Path $out 'README.txt')
+          $source = Join-Path $env:RUNNER_TEMP 'ru6-source'
+          $notices = Join-Path $env:RUNNER_TEMP 'ru6-source-notices'
+          New-Item -ItemType Directory -Force -Path $source,$notices | Out-Null
+          git rev-parse HEAD | Set-Content (Join-Path $notices 'source-commit.txt')
+          git submodule status --recursive | Set-Content (Join-Path $notices 'submodule-commits.txt')
+          @'
+          import os, pathlib, tarfile, hashlib, json, urllib.request, shutil, re
+          root = pathlib.Path.cwd()
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ru6-source"
+          notices = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ru6-source-notices"
+          # Preserve exact checkout, source dependencies and build scripts. Exclude
+          # Git metadata and executable/object/library binaries; do not publish
+          # this unreviewed evidence archive as corresponding source.
+          omit = {".dll", ".exe", ".obj", ".pdb", ".lib", ".a", ".so", ".dylib", ".msi"}
+          def keep(info):
+              p = pathlib.PurePosixPath(info.name)
+              if ".git" in p.parts or p.suffix.lower() in omit:
+                  return None
+              if info.issym() or info.islnk():
+                  return info
+              return info
+          with tarfile.open(out / "MeshLab-RU6-cached-source-tree.tar.gz", "w:gz", compresslevel=3) as t:
+              t.add(root, arcname="MeshLab-RU6", filter=keep)
+          qt_base = "https://download.qt.io/archive/qt/5.15/5.15.2/submodules/"
+          urls = {f"{m}-everywhere-src-5.15.2.tar.xz": qt_base + f"{m}-everywhere-src-5.15.2.tar.xz"
+                  for m in ("qtbase","qtsvg","qtimageformats","qttranslations","qttools")}
+          urls.update({
+              "gmp-5.0.1.tar.bz2": "https://ftp.gnu.org/gnu/gmp/gmp-5.0.1.tar.bz2",
+              "mpfr-3.0.0.tar.bz2": "https://www.mpfr.org/mpfr-3.0.0/mpfr-3.0.0.tar.bz2",
+              "embree-v4.3.3.tar.gz": "https://github.com/RenderKit/embree/archive/refs/tags/v4.3.3.tar.gz",
+              "oneTBB-v2021.6.0.tar.gz": "https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v2021.6.0.tar.gz",
+          })
+          results = []
+          for name, url in urls.items():
+              dest = out / name
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"MeshLab-RU-source-review"}), timeout=120) as response, dest.open("wb") as f:
+                      shutil.copyfileobj(response, f)
+                  with tarfile.open(dest, "r:*") as t:
+                      count = 0
+                      for member in t:
+                          if not member.isfile() or member.size > 5_000_000:
+                              continue
+                          p = pathlib.PurePosixPath(member.name)
+                          if p.is_absolute() or ".." in p.parts:
+                              raise ValueError("unsafe archive member")
+                          if not re.search(r"^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|THIRD[-_ ]?PARTY|qt_attribution|README)",p.name,re.I):
+                              continue
+                          if p.suffix.lower() in omit:
+                              continue
+                          target = notices / name / pathlib.Path(*p.parts)
+                          target.parent.mkdir(parents=True,exist_ok=True)
+                          f = t.extractfile(member)
+                          if f:
+                              target.write_bytes(f.read())
+                              count += 1
+                  results.append({"file":name,"url":url,"status":"downloaded; binary correspondence not yet established","notices":count})
+              except Exception as e:
+                  if dest.exists(): dest.unlink()
+                  results.append({"file":name,"url":url,"status":"FAILED","error":str(e)})
+          for f in out.iterdir():
+              if f.is_file():
+                  with f.open("rb") as stream:
+                      digest = hashlib.file_digest(stream,"sha256").hexdigest()
+                  results.append({"file":f.name,"sha256":digest,"size":f.stat().st_size})
+          (notices/"download-manifest.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
+          (notices/"REVIEW-STATUS.txt").write_text(
+              "Evidence only. Original run 47750062137. Qt version and GMP/MPFR base releases identified; exact Windows patches/build recipes and nested notices must be verified. Cache snapshot may precede CMake modifications. No binary release or publication authorized by this workflow.\n", encoding="utf-8")
+          '@ | Set-Content (Join-Path $env:RUNNER_TEMP 'recover_ru6_sources.py') -Encoding utf8
+          python (Join-Path $env:RUNNER_TEMP 'recover_ru6_sources.py')
+          if ($LASTEXITCODE -ne 0) { throw 'Source recovery failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: MeshLab-RU6-License-Evidence
-          path: license-evidence/
+          name: MeshLab-RU6-Source-Notices
+          path: ${{ runner.temp }}/ru6-source-notices/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeshLab-RU6-Source-Materials
+          path: ${{ runner.temp }}/ru6-source/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
